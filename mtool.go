@@ -22,7 +22,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/avct/uasurfer"
+	"github.com/LumenResearch/uasurfer"
 	"github.com/mateors/money"
 	uuid "github.com/satori/go.uuid"
 	"golang.org/x/crypto/bcrypt"
