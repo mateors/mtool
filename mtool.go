@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -344,23 +346,51 @@ func MapToString(sRow map[string]string) string {
 	return b.String()
 }
 
-// ReadUserIP read ip from http pointer to request
 func ReadUserIP(r *http.Request) string {
+	// 1. Check proxy headers in priority order
 	for _, h := range ipHeaders {
-		if ip := r.Header.Get(h); ip != "" {
-			return ip
+		headerVal := r.Header.Get(h)
+		if headerVal == "" {
+			continue
+		}
+
+		// Headers like X-Forwarded-For can contain multiple IPs: "client, proxy1, proxy2"
+		// The leftmost IP is the original client IP
+		for _, part := range strings.Split(headerVal, ",") {
+			if validIP := cleanAndValidateIP(part); validIP != "" {
+				return validIP
+			}
 		}
 	}
 
-	if ip := r.FormValue("ip"); ip != "" {
-		return ip
+	// 2. Fallback to RemoteAddr (always contains "IP:port" in net/http)
+	if validIP := cleanAndValidateIP(r.RemoteAddr); validIP != "" {
+		return validIP
 	}
 
-	ip := r.RemoteAddr
-	if ip == "" {
-		fmt.Println("IP Detect using ReadUserIP:: NO IP FOUND", r.Referer())
+	log.Println("IP Detect using ReadUserIP:: NO IP FOUND", r.Referer())
+	return ""
+}
+
+// cleanAndValidateIP strips whitespace, removes ports (handling IPv6 brackets), and validates the IP.
+func cleanAndValidateIP(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
 	}
-	return ip
+
+	// Strip port if present (e.g., "192.0.2.1:54321" or "[2001:db8::1]:54321")
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		raw = host
+	}
+
+	// ParseIP handles both IPv4 and IPv6 and returns nil if invalid
+	parsed := net.ParseIP(raw)
+	if parsed == nil {
+		return ""
+	}
+
+	return parsed.String()
 }
 
 // StartEndDate takes two argument, both are string, dateTime="", layout := "2006-01-02 03:04:05"
