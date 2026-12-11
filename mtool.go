@@ -11,8 +11,6 @@ import (
 	"fmt"
 	"html/template"
 	"io"
-	"log"
-	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/LumenResearch/uasurfer"
@@ -30,69 +29,144 @@ import (
 	"golang.org/x/text/language"
 )
 
+var (
+	reStringToMap = regexp.MustCompile(`([a-zA-Z_]*):(.*)`)
+	reIPv6Addr    = regexp.MustCompile(`^\[(.*)\]:(\d+)$`)
+
+	ipHeaders = [...]string{
+		"X-Client-IP",
+		"X-Forwarded-For",
+		"CF-Connecting-IP",
+		"Fastly-Client-Ip",
+		"True-Client-Ip",
+		"X-Real-Ip",
+		"X-Cluster-Client-IP",
+		"X-Forwarded",
+	}
+
+	regexCacheMu sync.RWMutex
+	regexCache   = make(map[string]*regexp.Regexp, 32)
+)
+
+const maxRegexCacheSize = 1024
+
+func getRegex(pattern string) *regexp.Regexp {
+	regexCacheMu.RLock()
+	re, ok := regexCache[pattern]
+	regexCacheMu.RUnlock()
+	if ok {
+		return re
+	}
+
+	re = regexp.MustCompile(pattern)
+
+	regexCacheMu.Lock()
+	if len(regexCache) < maxRegexCacheSize {
+		regexCache[pattern] = re
+	}
+	regexCacheMu.Unlock()
+	return re
+}
+
+func toFloat64(v interface{}) float64 {
+	switch val := v.(type) {
+	case float64:
+		return val
+	case float32:
+		return float64(val)
+	case int:
+		return float64(val)
+	case int64:
+		return float64(val)
+	case int32:
+		return float64(val)
+	case uint:
+		return float64(val)
+	case uint64:
+		return float64(val)
+	case string:
+		f, _ := strconv.ParseFloat(val, 64)
+		return f
+	default:
+		f, _ := strconv.ParseFloat(fmt.Sprintf("%v", v), 64)
+		return f
+	}
+}
+
 // ToString take one argument of any dataType and convert into string
 func ToString(data interface{}) string {
-	return fmt.Sprintf("%v", data)
+	switch v := data.(type) {
+	case string:
+		return v
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case int32:
+		return strconv.FormatInt(int64(v), 10)
+	case uint:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint64:
+		return strconv.FormatUint(v, 10)
+	case bool:
+		return strconv.FormatBool(v)
+	default:
+		return fmt.Sprintf("%v", data)
+	}
 }
 
 // TimeNow current system time mysql datetime format
 // 2006-01-02 15:04:05 = 4digitYear-2digitMonth-2digitDate 24HourFormatHour:minute:second
 func TimeNow() string {
-	t1 := time.Now()
-	return t1.Format("2006-01-02 15:04:05")
+	return time.Now().Format("2006-01-02 15:04:05")
 }
 
 // TimeNowFormatted "2006-01-02 15:04:05"
 // Any format you wish as an output
 func TimeNowFormatted(timeFormat string) string {
-	t1 := time.Now()
-	return t1.Format(timeFormat)
+	return time.Now().Format(timeFormat)
 }
 
 // GetVarType any variable to its underlysing data type
 func GetVarType(myvar interface{}) string {
+	if myvar == nil {
+		return reflect.Invalid.String()
+	}
 	return reflect.TypeOf(myvar).Kind().String()
 }
 
 // GetStructName get struct to its name
 func GetStructName(myvar interface{}) string {
-
-	var structName string
-	valueOf := reflect.ValueOf(myvar)
-	if valueOf.Type().Kind() == reflect.Ptr {
-		structName = reflect.Indirect(valueOf).Type().Name()
-	} else {
-		structName = valueOf.Type().Name()
+	if myvar == nil {
+		return ""
 	}
-	return structName
+	t := reflect.TypeOf(myvar)
+	if t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	return t.Name()
 }
 
 // MapToCleanFieldSlice ...
 func MapToCleanFieldSlice(sfMap map[string]string) []string {
-
-	var fields = []string{}
+	fields := make([]string, 0, len(sfMap))
 	for k := range sfMap {
-		v := strings.Split(k, ",")
-		if len(v) > 0 {
-			fields = append(fields, v[0])
-		}
+		field, _, _ := strings.Cut(k, ",")
+		fields = append(fields, field)
 	}
 	return fields
 }
 
 // StructToFieldsType get struct to its field_name and data type
 func StructToFieldsType(structRef interface{}) map[string]string {
-
-	oMap := make(map[string]string, 0)
-	iVal := reflect.ValueOf(structRef).Elem()
-	typ := iVal.Type()
-	for i := 0; i < iVal.NumField(); i++ {
-
-		f := iVal.Field(i)
-		tag := typ.Field(i).Tag.Get("json")
-		vtype := f.Kind().String()
+	typ := reflect.TypeOf(structRef).Elem()
+	n := typ.NumField()
+	oMap := make(map[string]string, n)
+	for i := 0; i < n; i++ {
+		f := typ.Field(i)
+		tag := f.Tag.Get("json")
 		if _, isExist := oMap[tag]; !isExist {
-			oMap[tag] = vtype
+			oMap[tag] = f.Type.Kind().String()
 		}
 	}
 	return oMap
@@ -100,13 +174,11 @@ func StructToFieldsType(structRef interface{}) map[string]string {
 
 // StructToFields structToFields
 func StructToFields(structRef interface{}) []string {
-
-	cols := make([]string, 0)
-	iVal := reflect.ValueOf(structRef).Elem()
-	typ := iVal.Type()
-	for i := 0; i < iVal.NumField(); i++ {
-		tag := typ.Field(i).Tag.Get("json")
-		cols = append(cols, tag)
+	typ := reflect.TypeOf(structRef).Elem()
+	n := typ.NumField()
+	cols := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		cols = append(cols, typ.Field(i).Tag.Get("json"))
 	}
 	return cols
 }
@@ -119,14 +191,11 @@ func HashCompare(password, hashpassword string) bool {
 
 // HashBcrypt Generate string to hash
 func HashBcrypt(password string) (hash string) {
-
 	bytes, err := bcrypt.GenerateFromPassword([]byte(password), 14)
 	if err != nil {
-		hash = err.Error()
-		return
+		return err.Error()
 	}
-	hash = string(bytes)
-	return
+	return string(bytes)
 }
 
 func EncodeStr(text, password string) (hexcode string) {
@@ -170,31 +239,16 @@ func DecodeStr(hexcode, password string) (plaintext string) {
 	return string(byteStr)
 }
 
-func createHash(key string) string {
-	hasher := md5.New()
-	hasher.Write([]byte(key))
-	return hex.EncodeToString(hasher.Sum(nil))
+func createHashBytes(key string) [32]byte {
+	sum := md5.Sum([]byte(key))
+	var hexKey [32]byte
+	hex.Encode(hexKey[:], sum[:])
+	return hexKey
 }
 
 func encrypt(data []byte, passphrase string) ([]byte, error) {
-
-	block, _ := aes.NewCipher([]byte(createHash(passphrase)))
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err = io.ReadFull(rand.Reader, nonce); err != nil {
-		return nil, err
-	}
-	ciphertext := gcm.Seal(nonce, nonce, data, nil)
-	return ciphertext, nil
-}
-
-func decrypt(data []byte, passphrase string) ([]byte, error) {
-
-	key := []byte(createHash(passphrase))
-	block, err := aes.NewCipher(key)
+	key := createHashBytes(passphrase)
+	block, err := aes.NewCipher(key[:])
 	if err != nil {
 		return nil, err
 	}
@@ -203,33 +257,47 @@ func decrypt(data []byte, passphrase string) ([]byte, error) {
 		return nil, err
 	}
 	nonceSize := gcm.NonceSize()
-	nonce, ciphertext := data[:nonceSize], data[nonceSize:]
-	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
+	buf := make([]byte, nonceSize, nonceSize+len(data)+gcm.Overhead())
+	if _, err = io.ReadFull(rand.Reader, buf); err != nil {
+		return nil, err
+	}
+	return gcm.Seal(buf, buf, data, nil), nil
+}
+
+func decrypt(data []byte, passphrase string) ([]byte, error) {
+	key := createHashBytes(passphrase)
+	block, err := aes.NewCipher(key[:])
 	if err != nil {
 		return nil, err
 	}
-	return plaintext, nil
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonceSize := gcm.NonceSize()
+	if len(data) < nonceSize {
+		return nil, errors.New("ciphertext too short")
+	}
+	nonce, ciphertext := data[:nonceSize], data[nonceSize:]
+	return gcm.Open(nil, nonce, ciphertext, nil)
 }
 
 // ValueType ...
 func ValueType(v interface{}) string {
-	xType := reflect.ValueOf(v).Kind().String()
-	return xType
+	return reflect.ValueOf(v).Kind().String()
 }
 
 // GetMapValue safer way to get value from map
 func GetMapValue(mapData map[string]string, key string) (val string) {
-	if v, isOk := mapData[key]; isOk {
-		val = v
-	}
-	return
+	return mapData[key]
 }
 
 // GetMapValueI safer way to get value from map
 func GetMapValueI(mapData map[string]interface{}, key string) (val string) {
-
 	if v, isOk := mapData[key]; isOk {
-		val = v.(string)
+		if s, ok := v.(string); ok {
+			val = s
+		}
 	}
 	return
 }
@@ -238,13 +306,20 @@ func GetMapValueI(mapData map[string]interface{}, key string) (val string) {
 // input=access_name:student,cid:1,login_id:2
 // output=map[access_name:student cid:1 login_id:2]
 func StringToMap(output string) map[string]string {
-
-	sMap := make(map[string]string, 0)
-	slice := strings.Split(output, ",")
-	for _, val := range slice {
-		slc := RegExFindMatch(`([a-zA-Z_]*):(.*)`, val)
-		if len(slc) == 3 {
+	if output == "" {
+		return map[string]string{}
+	}
+	sMap := make(map[string]string, strings.Count(output, ",")+1)
+	rest := output
+	for {
+		var val string
+		var hasMore bool
+		val, rest, hasMore = strings.Cut(rest, ",")
+		if slc := reStringToMap.FindStringSubmatch(val); len(slc) == 3 {
 			sMap[slc[1]] = slc[2]
+		}
+		if !hasMore {
+			break
 		}
 	}
 	return sMap
@@ -254,78 +329,45 @@ func StringToMap(output string) map[string]string {
 // input=map[access_name:student cid:1 login_id:2]
 // output=access_name:student,cid:1,login_id:2
 func MapToString(sRow map[string]string) string {
-
-	var output string
-	for key, val := range sRow {
-		str := fmt.Sprintf("%s:%v", key, val)
-		output += str + ","
+	if len(sRow) == 0 {
+		return ""
 	}
-	output = strings.TrimRight(output, ",")
-	return output
+	var b strings.Builder
+	for key, val := range sRow {
+		if b.Len() > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(key)
+		b.WriteByte(':')
+		b.WriteString(val)
+	}
+	return b.String()
 }
 
 // ReadUserIP read ip from http pointer to request
 func ReadUserIP(r *http.Request) string {
-
-	IPAddress := r.Header.Get("X-Client-IP")
-	if IPAddress != "" {
-		return IPAddress
+	for _, h := range ipHeaders {
+		if ip := r.Header.Get(h); ip != "" {
+			return ip
+		}
 	}
 
-	IPAddress = r.Header.Get("X-Forwarded-For")
-	if IPAddress != "" {
-		return IPAddress
+	if ip := r.FormValue("ip"); ip != "" {
+		return ip
 	}
 
-	IPAddress = r.Header.Get("CF-Connecting-IP")
-	if IPAddress != "" {
-		return IPAddress
-	}
-
-	IPAddress = r.Header.Get("Fastly-Client-Ip")
-	if IPAddress != "" {
-		return IPAddress
-	}
-
-	IPAddress = r.Header.Get("True-Client-Ip")
-	if IPAddress != "" {
-		return IPAddress
-	}
-
-	IPAddress = r.Header.Get("X-Real-Ip")
-	if IPAddress != "" {
-		return IPAddress
-	}
-
-	IPAddress = r.Header.Get("X-Cluster-Client-IP")
-	if IPAddress != "" {
-		return IPAddress
-	}
-
-	IPAddress = r.Header.Get("X-Forwarded")
-	if IPAddress != "" {
-		return IPAddress
-	}
-
-	IPAddress = r.FormValue("ip") //r.RemoteAddr
-	if IPAddress != "" {
-		return IPAddress
-	}
-
-	IPAddress = r.RemoteAddr
-	if IPAddress == "" {
+	ip := r.RemoteAddr
+	if ip == "" {
 		fmt.Println("IP Detect using ReadUserIP:: NO IP FOUND", r.Referer())
 	}
-	return IPAddress
+	return ip
 }
 
 // StartEndDate takes two argument, both are string, dateTime="", layout := "2006-01-02 03:04:05"
 func StartEndDate(dateTime, layout string) (startDate, endDate string) {
-
 	var dtime time.Time
 	if dateTime == "" {
 		dtime = time.Now()
-
 	} else {
 		dtime, _ = time.Parse(layout, dateTime)
 	}
@@ -338,19 +380,12 @@ func StartEndDate(dateTime, layout string) (startDate, endDate string) {
 
 // GenerateVisitorSession using uuid
 func GenerateVisitorSession() string {
-
-	v1 := uuid.NewV1()
-	v1string := fmt.Sprintf("%v", v1)
-	return strings.ToUpper(v1string)
+	return strings.ToUpper(uuid.NewV1().String())
 }
 
 func formatCommas(num int) string {
-
-	str := fmt.Sprintf("%d", num)
-	re, err := regexp.Compile(`(d+)(d{3})`)
-	if err != nil {
-		return ""
-	}
+	str := strconv.Itoa(num)
+	re := getRegex(`(d+)(d{3})`)
 	for n := ""; n != str; {
 		n = str
 		str = re.ReplaceAllString(str, "$1,$2")
@@ -360,18 +395,27 @@ func formatCommas(num int) string {
 
 // CleanText takes any string containing any character and return Alphanumeric
 func CleanText(example string) string {
-
-	reg, err := regexp.Compile("[^a-zA-Z0-9 ]+")
-	if err != nil {
-		log.Fatal(err)
+	for i := 0; i < len(example); i++ {
+		c := example[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ') {
+			var b strings.Builder
+			b.Grow(len(example))
+			b.WriteString(example[:i])
+			for j := i + 1; j < len(example); j++ {
+				ch := example[j]
+				if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ' ' {
+					b.WriteByte(ch)
+				}
+			}
+			return b.String()
+		}
 	}
-	return reg.ReplaceAllString(example, "")
+	return example
 }
 
 // SQLNullString for sql null char
 func SQLNullString(s interface{}) sql.NullString {
-
-	d := fmt.Sprintf("%v", s)
+	d := ToString(s)
 	if len(d) == 0 {
 		return sql.NullString{}
 	}
@@ -383,66 +427,48 @@ func SQLNullString(s interface{}) sql.NullString {
 
 // BrowserInfo2 parse useragent to map
 func BrowserInfo2(userAgent string) map[string]string {
-
-	info := make(map[string]string, 0)
 	ua := uasurfer.Parse(userAgent)
-	device := ua.DeviceType.StringTrimPrefix()
-
-	info["device"] = device
-	info["browser_version"] = fmt.Sprintf("%s %v.%v.%v", ua.Browser.Name.StringTrimPrefix(), ua.Browser.Version.Major, ua.Browser.Version.Minor, ua.Browser.Version.Patch)
-	info["os_version"] = fmt.Sprintf("%s %v", ua.OS.Name.StringTrimPrefix(), ua.OS.Version.Major)
-	info["platform"] = ua.OS.Platform.StringTrimPrefix()
-	return info
+	return map[string]string{
+		"device":          ua.DeviceType.StringTrimPrefix(),
+		"browser_version": fmt.Sprintf("%s %d.%d.%d", ua.Browser.Name.StringTrimPrefix(), ua.Browser.Version.Major, ua.Browser.Version.Minor, ua.Browser.Version.Patch),
+		"os_version":      fmt.Sprintf("%s %d", ua.OS.Name.StringTrimPrefix(), ua.OS.Version.Major),
+		"platform":        ua.OS.Platform.StringTrimPrefix(),
+	}
 }
 
 // BrowserInfo parse useragent to map
 func BrowserInfo(userAgent, battery string) map[string]string {
-
-	info := make(map[string]string, 0)
-	//myUA := "User-agent header: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/80.0.3987.163 Safari/537.36"
-	// Parse() returns all attributes, including returning the full UA string last
 	ua := uasurfer.Parse(userAgent)
 	device := ua.DeviceType.StringTrimPrefix()
 
 	if battery == "true" {
 		device = "Laptop"
-
 	} else if battery == "false" && device == "Computer" {
 		device = "Desktop"
-
-	} else {
-		//device=device
 	}
-	info["device"] = device
-	info["browser_version"] = fmt.Sprintf("%s %v.%v.%v", ua.Browser.Name.StringTrimPrefix(), ua.Browser.Version.Major, ua.Browser.Version.Minor, ua.Browser.Version.Patch)
-	info["os_version"] = fmt.Sprintf("%s %v", ua.OS.Name.StringTrimPrefix(), ua.OS.Version.Major)
-	info["platform"] = ua.OS.Platform.StringTrimPrefix()
-	return info
 
+	return map[string]string{
+		"device":          device,
+		"browser_version": fmt.Sprintf("%s %d.%d.%d", ua.Browser.Name.StringTrimPrefix(), ua.Browser.Version.Major, ua.Browser.Version.Minor, ua.Browser.Version.Patch),
+		"os_version":      fmt.Sprintf("%s %d", ua.OS.Name.StringTrimPrefix(), ua.OS.Version.Major),
+		"platform":        ua.OS.Platform.StringTrimPrefix(),
+	}
 }
 
 // CheckFileOrFolderExist takes one argument
 func CheckFileOrFolderExist(dirName string) bool {
-
-	if _, err := os.Stat(dirName); os.IsNotExist(err) {
-		return false
-	}
-	return true
+	_, err := os.Stat(dirName)
+	return !os.IsNotExist(err)
 }
 
 // RegExFindMatch find pattern in data string
 func RegExFindMatch(pattern, data string) (match []string) {
-
-	var myExp = regexp.MustCompile(pattern)
-	match = myExp.FindStringSubmatch(data)
-
-	return
+	return getRegex(pattern).FindStringSubmatch(data)
 }
 
 // IPAddress [::1] to fresh ip
 func IPAddress(RemoteAddr string) (ipaddress string) {
-
-	matchA := RegExFindMatch(`^\[(.*)\]:(\d+)$`, RemoteAddr)
+	matchA := reIPv6Addr.FindStringSubmatch(RemoteAddr)
 	if len(matchA) == 3 {
 		ipaddress = matchA[1]
 	}
@@ -451,47 +477,31 @@ func IPAddress(RemoteAddr string) (ipaddress string) {
 
 // TimeStampToDate formatted date
 func TimeStampToDate(timeStamp string) (dateFormated string) {
-
 	i, err := strconv.ParseInt(timeStamp, 10, 64)
 	if err != nil {
 		fmt.Println("ERROR", err.Error())
 		return
 	}
-
-	tm := time.Unix(i, 0)
-	dateFormated = tm.Format("2006-01-02 15:04:05")
-
-	return
+	return time.Unix(i, 0).Format("2006-01-02 15:04:05")
 }
 
 // ArrayValueExist Make sure a value exist in_array or not
 func ArrayValueExist(array []string, value string) bool {
-
-	indx := ReturnIndexByValue(array, value)
-	//fmt.Println(indx)
-	if indx == -1 {
-		//fmt.Println("NOT FOUND")
-		return false
-	}
-
-	return true
+	return ReturnIndexByValue(array, value) != -1
 }
 
 // ArrayFind Find a value in_array with its index number
 func ArrayFind(array []string, value string) (bool, int) {
-
 	indx := ReturnIndexByValue(array, value)
 	if indx == -1 {
-		//fmt.Println("NOT FOUND")
 		return false, -1
 	}
-
 	return true, indx
 }
 
 // ArrayDiff Input two string array and get the difference value array
 func ArrayDiff(a, b []string) []string {
-	temp := map[string]int{}
+	temp := make(map[string]int, len(a))
 	for _, s := range a {
 		temp[s]++
 	}
@@ -510,7 +520,7 @@ func ArrayDiff(a, b []string) []string {
 
 // ArrayDuplicate Get the duplicate value array from two different array
 func ArrayDuplicate(a, b []string) []string {
-	temp := map[string]int{}
+	temp := make(map[string]int, len(a))
 	for _, s := range a {
 		temp[s]++
 	}
@@ -557,69 +567,58 @@ var FuncMap = template.FuncMap{
 
 // WishList check if product_id exist in whishlist
 func WishList(productID string, wisthList []map[string]interface{}) bool {
-
 	for _, row := range wisthList {
-
-		if pid, ok := row["product_id"]; ok {
-			if pid.(string) == productID {
-
-				return true
-			}
+		if pid, ok := row["product_id"].(string); ok && pid == productID {
+			return true
 		}
 	}
-
 	return false
 }
 
 // ParseDimension for samsung/FDL company mobile handset only
 func ParseDimension(text, separator string) map[string]string {
-
-	slice := strings.Split(text, separator)
-	dimension := make(map[string]string, 0)
-
-	for i, v := range slice {
-		if i == 0 {
-			dimension["width"] = v
-		} else if i == 1 {
-			dimension["height"] = v
-		} else if i == 2 {
-			dimension["thickness"] = v
+	dimension := make(map[string]string, 3)
+	w, rest, ok := strings.Cut(text, separator)
+	dimension["width"] = w
+	if ok {
+		h, rest2, ok2 := strings.Cut(rest, separator)
+		dimension["height"] = h
+		if ok2 {
+			t, _, _ := strings.Cut(rest2, separator)
+			dimension["thickness"] = t
 		}
 	}
-
 	return dimension
 }
 
 // StringToSlice create a slice using separator
 func StringToSlice(text, separator string) (slice []string) {
-
-	slice = strings.Split(text, separator) //separator=","
-	return
+	return strings.Split(text, separator)
 }
 
 // ReplaceSpaceBy remove space by any given char
 func ReplaceSpaceBy(productName, replaceby string) (formattedName string) {
-	formattedName = strings.Replace(productName, " ", "-", -1)
-	return
+	return strings.ReplaceAll(productName, " ", "-")
 }
 
 // SubTotal calculate total of a map
 func SubTotal(data []map[string]interface{}) float64 {
-
 	var total float64
 	for _, row := range data {
-		payableAmount, _ := strconv.ParseFloat(row["payable_amount"].(string), 64)
-		total += payableAmount
+		if s, ok := row["payable_amount"].(string); ok {
+			payableAmount, _ := strconv.ParseFloat(s, 64)
+			total += payableAmount
+		}
 	}
 	return total
 }
 
-func getParams(regEx, url string) (paramsMap map[string]string) {
-
-	var compRegEx = regexp.MustCompile(regEx)
-	match := compRegEx.FindStringSubmatch(url)
-	paramsMap = make(map[string]string)
-	for i, name := range compRegEx.SubexpNames() {
+func getParams(regEx, rawURL string) (paramsMap map[string]string) {
+	compRegEx := getRegex(regEx)
+	match := compRegEx.FindStringSubmatch(rawURL)
+	names := compRegEx.SubexpNames()
+	paramsMap = make(map[string]string, len(names))
+	for i, name := range names {
 		if i > 0 && i <= len(match) {
 			paramsMap[name] = match[i]
 		}
@@ -629,16 +628,22 @@ func getParams(regEx, url string) (paramsMap map[string]string) {
 
 // LinkDetailsParser link string to map
 func LinkDetailsParser(data string) map[string]string {
-
-	match := make(map[string]string, 0)
-	sA := strings.Split(data, ",")
-	for _, v := range sA {
-		vA := strings.Split(v, ":")
-		key := vA[0]
-		val := vA[1]
-		_, keyExist := match[key]
-		if !keyExist {
-			match[key] = val
+	match := make(map[string]string, strings.Count(data, ",")+1)
+	rest := data
+	for {
+		var item string
+		var hasMore bool
+		item, rest, hasMore = strings.Cut(rest, ",")
+		if key, val, ok := strings.Cut(item, ":"); ok {
+			if idx := strings.IndexByte(val, ':'); idx >= 0 {
+				val = val[:idx]
+			}
+			if _, keyExist := match[key]; !keyExist {
+				match[key] = val
+			}
+		}
+		if !hasMore {
+			break
 		}
 	}
 	return match
@@ -652,11 +657,10 @@ func MoneyFormat(amount interface{}) string {
 
 // GetLinkRowByField for template page
 func GetLinkRowByField(tableRows []map[string]interface{}, fieldName, menuID string) (sRow []map[string]interface{}) {
-
 	for _, rMap := range tableRows {
-		fieldVal := rMap[fieldName].(string) //product_id
-		linkID := rMap["link_id"].(string)
-		if fieldVal == menuID && len(linkID) > 0 {
+		fieldVal, ok1 := rMap[fieldName].(string)
+		linkID, ok2 := rMap["link_id"].(string)
+		if ok1 && ok2 && fieldVal == menuID && len(linkID) > 0 {
 			sRow = append(sRow, rMap)
 		}
 	}
@@ -665,11 +669,10 @@ func GetLinkRowByField(tableRows []map[string]interface{}, fieldName, menuID str
 
 // GetLinkRow getMatchedRow for go template
 func GetLinkRow(tableRows []map[string]interface{}, imenuID string) (sRow []map[string]interface{}) {
-
 	for _, rMap := range tableRows {
-		menuID := rMap["menu_id"].(string)
-		linkID := rMap["link_id"].(string)
-		if menuID == imenuID && len(linkID) > 0 {
+		menuID, ok1 := rMap["menu_id"].(string)
+		linkID, ok2 := rMap["link_id"].(string)
+		if ok1 && ok2 && menuID == imenuID && len(linkID) > 0 {
 			sRow = append(sRow, rMap)
 		}
 	}
@@ -678,10 +681,8 @@ func GetLinkRow(tableRows []map[string]interface{}, imenuID string) (sRow []map[
 
 // GetMatchedRow for golang html template
 func GetMatchedRow(tableRows []map[string]interface{}, fieldName, matchValue string) (sRow []map[string]interface{}) {
-
 	for _, rMap := range tableRows {
-		fvalue := rMap[fieldName].(string)
-		if fvalue == matchValue {
+		if fvalue, ok := rMap[fieldName].(string); ok && fvalue == matchValue {
 			sRow = append(sRow, rMap)
 		}
 	}
@@ -690,17 +691,15 @@ func GetMatchedRow(tableRows []map[string]interface{}, fieldName, matchValue str
 
 // GetImageMenus for link create purpose
 func GetImageMenus(tableRows []map[string]interface{}, menuID string) map[string]interface{} {
-
-	data := make(map[string]interface{}, 0)
+	data := make(map[string]interface{})
 	for _, rMap := range tableRows {
-
-		fvalue := rMap["parent"].(string)
-		image := rMap["image"].(string)
-		if fvalue == menuID && image != "" {
-			linkURL := rMap["link_url"].(string)
-			_, ok := data[linkURL]
-			if !ok {
-				data[linkURL] = image
+		fvalue, ok1 := rMap["parent"].(string)
+		image, ok2 := rMap["image"].(string)
+		if ok1 && ok2 && fvalue == menuID && image != "" {
+			if linkURL, ok3 := rMap["link_url"].(string); ok3 {
+				if _, ok := data[linkURL]; !ok {
+					data[linkURL] = image
+				}
 			}
 		}
 	}
@@ -709,18 +708,15 @@ func GetImageMenus(tableRows []map[string]interface{}, menuID string) map[string
 
 // GetTextMenus for text link
 func GetTextMenus(tableRows []map[string]interface{}, menuID string) map[string]interface{} {
-
-	data := make(map[string]interface{}, 0)
+	data := make(map[string]interface{})
 	for _, rMap := range tableRows {
-
-		fvalue := rMap["parent"].(string) //product_id
-		image := rMap["image"].(string)
-		if fvalue == menuID && image == "" {
-			menuName := rMap["menu_name"].(string)
-			menuID := rMap["menu_id"]
-			_, ok := data[menuName]
-			if !ok {
-				data[menuName] = menuID
+		fvalue, ok1 := rMap["parent"].(string)
+		image, ok2 := rMap["image"].(string)
+		if ok1 && ok2 && fvalue == menuID && image == "" {
+			if menuName, ok3 := rMap["menu_name"].(string); ok3 {
+				if _, ok := data[menuName]; !ok {
+					data[menuName] = rMap["menu_id"]
+				}
 			}
 		}
 	}
@@ -729,53 +725,39 @@ func GetTextMenus(tableRows []map[string]interface{}, menuID string) map[string]
 
 // AmountFromDebitCredit to get which one has value not 0
 func AmountFromDebitCredit(debit, credit interface{}) (famount string) {
-
-	sdebit := fmt.Sprintf("%v", debit)
-	scredit := fmt.Sprintf("%v", credit)
+	sdebit := ToString(debit)
+	scredit := ToString(credit)
 
 	if sdebit == "" {
 		famount = scredit
 	} else if scredit == "" {
 		famount = sdebit
 	}
-
 	return
 }
 
 // FormateDate date formatter
 func FormateDate(date string) (fdate string) {
-
-	inputFormat := "2006-01-02"
-	outputFormat := "02/01/06"
-	fdate = DateTimeParser(date, inputFormat, outputFormat)
-	return
+	return DateTimeParser(date, "2006-01-02", "02/01/06")
 }
 
 // GetSign Get a sign looking at voucher_name, used in transaction
 func GetSign(voucherName string) (sign string) {
-
-	plusAray := []string{"Balance Add", "Add", "Add Balance"}
-	minusAray := []string{"Balance Transfer", "Transfer"}
-
-	_, inPlus := StringInSlice(plusAray, voucherName)
-	_, inMinus := StringInSlice(minusAray, voucherName)
-
-	if inPlus {
-		sign = "+"
-	} else if inMinus {
-		sign = "-"
+	switch voucherName {
+	case "Balance Add", "Add", "Add Balance":
+		return "+"
+	case "Balance Transfer", "Transfer":
+		return "-"
+	default:
+		return ""
 	}
-	return
 }
 
 // GetFieldValue to get any field value
 func GetFieldValue(tableRows []map[string]interface{}, fieldName, findMyName string) (sRow map[string]interface{}) {
-
 	for _, rMap := range tableRows {
-		fvalue := rMap[fieldName].(string)
-		if fvalue == findMyName {
-			sRow = rMap
-			return
+		if fvalue, ok := rMap[fieldName].(string); ok && fvalue == findMyName {
+			return rMap
 		}
 	}
 	return nil
@@ -783,147 +765,135 @@ func GetFieldValue(tableRows []map[string]interface{}, fieldName, findMyName str
 
 // Plus to Add two input in golang html template
 func Plus(a, b interface{}) float64 {
-
-	astr := fmt.Sprintf("%v", a)
-	bstr := fmt.Sprintf("%v", b)
-	aflt, _ := strconv.ParseFloat(astr, 64)
-	bflt, _ := strconv.ParseFloat(bstr, 64)
-	return aflt + bflt
+	return toFloat64(a) + toFloat64(b)
 }
 
 // DivideBy to division on golang html template
 func DivideBy(a, b interface{}) float64 {
-
-	astr := fmt.Sprintf("%v", a)
-	bstr := fmt.Sprintf("%v", b)
-	aflt, _ := strconv.ParseFloat(astr, 64)
-	bflt, _ := strconv.ParseFloat(bstr, 64)
-	return aflt / bflt
+	return toFloat64(a) / toFloat64(b)
 }
 
 // Uplus to add multiple values
 func Uplus(nums ...interface{}) string {
-
 	total := 0
 	for _, num := range nums {
-		numstr := fmt.Sprintf("%v", num)
-		number, _ := strconv.Atoi(numstr)
-		total += number
+		switch v := num.(type) {
+		case int:
+			total += v
+		case int64:
+			total += int(v)
+		case int32:
+			total += int(v)
+		case string:
+			n, _ := strconv.Atoi(v)
+			total += n
+		default:
+			n, _ := strconv.Atoi(fmt.Sprintf("%v", num))
+			total += n
+		}
 	}
-	return fmt.Sprintf("%v", total)
+	return strconv.Itoa(total)
 }
 
 func ToTitle(str string) string {
-	caser := cases.Title(language.English)
-	return caser.String(str)
+	return cases.Title(language.English).String(str)
 }
 
 // AmountInWords any type amount to string type conversion
 func AmountInWords(amount interface{}) (inwords string) {
-	astr := fmt.Sprintf("%v", amount)
-	aflt, _ := strconv.ParseFloat(astr, 64)
-	inwords = ToTitle(ConvertAnd(int(aflt)))
-	return
+	return ToTitle(ConvertAnd(int(toFloat64(amount))))
 }
 
 // MtoString Custom function for template,
 // Takes one input of any formate and convert it to string
 func MtoString(a interface{}) string {
-	return fmt.Sprintf("%v", a) //interface to string
+	return ToString(a)
 }
 
 // Mminus Custom function for template,
 // Takes two input and return result after subtraction
 func Mminus(a, b interface{}) float64 {
-
-	astr := fmt.Sprintf("%v", a) //interface to string
-	bstr := fmt.Sprintf("%v", b) //interface to string
-
-	x, _ := strconv.ParseFloat(astr, 64)
-	y, _ := strconv.ParseFloat(bstr, 64)
-	return x - y
+	return toFloat64(a) - toFloat64(b)
 }
 
 // Mformat Custom function for template.
 // Takes an input (Any type including int,float64,string)
 // Return two decimal digit after the point/precision
 func Mformat(a interface{}) string {
-
-	astr := fmt.Sprintf("%v", a) //interface to string
-	aflt, _ := strconv.ParseFloat(astr, 64)
-	afmt := fmt.Sprintf("%.2f", aflt)
-	return afmt
+	return fmt.Sprintf("%.2f", toFloat64(a))
 }
 
 // MtoFloat64 Custom function for template.
 // Takes an input (Any type including int,float64,string)
 // Convert it to float64 and return
 func MtoFloat64(a interface{}) float64 {
-
-	astr := fmt.Sprintf("%v", a)
-	vflt, _ := strconv.ParseFloat(astr, 64)
-	return vflt
+	return toFloat64(a)
 }
 
 // RequestURLtoPage r.RequestURI to path and query string
 func RequestURLtoPage(requestURI string) (pageName, query string) {
-
 	purl, _ := url.Parse(requestURI)
 	path := strings.TrimLeft(purl.Path, "/")
-	pageName = strings.Replace(path, "/", "_", -1)
+	pageName = strings.ReplaceAll(path, "/", "_")
 	query = purl.RawQuery
 	return
 }
 
 // PaddingLeft ..
 func PaddingLeft(seed interface{}, padStr string, length int) (retStr string) {
-
-	paddingString := fmt.Sprintf("%v", seed)
-	var padCountInt = 1 + ((length - len(padStr)) / len(padStr))
+	paddingString := ToString(seed)
+	if length >= 0 && len(padStr) > 0 {
+		if len(paddingString) >= length {
+			return paddingString[len(paddingString)-length:]
+		}
+		if len(padStr) == 1 {
+			return strings.Repeat(padStr, length-len(paddingString)) + paddingString
+		}
+	}
+	padCountInt := 1 + ((length - len(padStr)) / len(padStr))
 	retStr = strings.Repeat(padStr, padCountInt) + paddingString
 	return retStr[(len(retStr) - length):]
 }
 
 // PaddingRight ...
 func PaddingRight(seed interface{}, padStr string, length int) (retStr string) {
-
-	paddingString := fmt.Sprintf("%v", seed)
-	var padCountInt = 1 + ((length - len(padStr)) / len(padStr))
+	paddingString := ToString(seed)
+	if length >= 0 && len(padStr) > 0 {
+		if len(paddingString) >= length {
+			return paddingString[:length]
+		}
+		if len(padStr) == 1 {
+			return paddingString + strings.Repeat(padStr, length-len(paddingString))
+		}
+	}
+	padCountInt := 1 + ((length - len(padStr)) / len(padStr))
 	retStr = paddingString + strings.Repeat(padStr, padCountInt)
 	return retStr[:length]
 }
 
 // GenerateBlockNumber unique hexa code
 func GenerateBlockNumber() (blockNumber string) {
-
 	v1 := uuid.NewV1()
-	v1string := fmt.Sprintf("%x", v1)
-	return strings.ToUpper(v1string[0:12])
+	var buf [12]byte
+	hex.Encode(buf[:], []byte(v1.String()[:6]))
+	return strings.ToUpper(string(buf[:]))
 }
 
 // GenerateLedgerNumber for accounting voucher
 func GenerateLedgerNumber(prefix, suffix string) (ledgerNumber string) {
-
-	ledgerNumber = fmt.Sprintf("%v%08s", prefix, suffix)
-	return
+	return fmt.Sprintf("%v%08s", prefix, suffix)
 }
 
 // GenerateDocNumber to Generate random unique document number
 func GenerateDocNumber(prefix string) (docNumber string) {
-
 	v1 := uuid.NewV1()
-	v1string := fmt.Sprintf("%s", v1)
-	randomValue := strings.ToUpper(v1string[0:8])
-	docNumber = fmt.Sprintf("%v%v", prefix, randomValue)
-	return
+	return prefix + strings.ToUpper(v1.String()[:8])
 }
 
 // DateTimeParser datetime parser according to your format
 func DateTimeParser(inputDateTime, inputFormat, outputFormat string) (datetime string) {
-
 	ptime, _ := time.Parse(inputFormat, inputDateTime)
-	datetime = ptime.Format(outputFormat)
-	return datetime
+	return ptime.Format(outputFormat)
 }
 
 // Sum input as many number as wish, get all number summation ex: 10.50,20.03,50.25
@@ -937,7 +907,6 @@ func Sum(nums ...float64) (total float64) {
 
 // ReturnIndexByValue to Get index number by its value from a slice
 func ReturnIndexByValue(s []string, val string) (index int) {
-
 	for index, v := range s {
 		if v == val {
 			return index
@@ -948,23 +917,22 @@ func ReturnIndexByValue(s []string, val string) (index int) {
 
 // RemoveFromSliceByValue Remove an item from a slice
 func RemoveFromSliceByValue(s []string, value string) []string {
-
 	index := ReturnIndexByValue(s, value)
-	na := RemoveFromSlice(s, index)
-	return na
+	if index == -1 {
+		return s
+	}
+	return RemoveFromSlice(s, index)
 }
 
 // RemoveFromSlice Remove an item from a slice
 func RemoveFromSlice(s []string, i int) []string {
-	a := append(s[:i], s[i+1:]...)
-	return a
+	return append(s[:i], s[i+1:]...)
 }
 
 // ErrorInSlice to detect error in a string
 func ErrorInSlice(slice []string, val string) (int, bool) {
-
 	for i, item := range slice {
-		if strings.Contains(item, val) == true {
+		if strings.Contains(item, val) {
 			return i, true
 		}
 	}
@@ -982,7 +950,6 @@ func StringInSlice(slice []string, val string) (int, bool) {
 
 // Call advance func used in
 func Call(m map[string]interface{}, name string, params ...interface{}) (result []reflect.Value, err error) {
-
 	f := reflect.ValueOf(m[name])
 	if len(params) != f.Type().NumIn() {
 		err = errors.New("the number of params is not adapted")
@@ -994,7 +961,6 @@ func Call(m map[string]interface{}, name string, params ...interface{}) (result 
 	}
 	result = f.Call(in)
 	return
-
 }
 
 // how many digit's groups to process
@@ -1028,30 +994,31 @@ func ConvertAnd(number int) string {
 }
 
 func convert(number int, useAnd bool) string {
-	// Zero rule
 	if number == 0 {
 		return _smallNumbers[0]
 	}
 
-	// Divide into three-digits group
 	var groups [groupsNumber]digitGroup
-	positive := math.Abs(float64(number))
+	positive := number
+	if positive < 0 {
+		positive = -positive
+	}
 
-	// Form three-digit groups
 	for i := 0; i < groupsNumber; i++ {
-		groups[i] = digitGroup(math.Mod(positive, 1000))
+		groups[i] = digitGroup(positive % 1000)
 		positive /= 1000
 	}
+
 	var textGroup [groupsNumber]string
 	for i := 0; i < groupsNumber; i++ {
 		textGroup[i] = digitGroup2Text(groups[i], useAnd)
 	}
+
 	combined := textGroup[0]
 	and := useAnd && (groups[0] > 0 && groups[0] < 100)
 
 	for i := 1; i < groupsNumber; i++ {
 		if groups[i] != 0 {
-
 			prefix := textGroup[i] + " " + _scaleNumbers[i]
 			if len(combined) != 0 {
 				prefix += separator(and)
@@ -1066,35 +1033,35 @@ func convert(number int, useAnd bool) string {
 	return combined
 }
 
-func intMod(x, y int) int {
-	return int(math.Mod(float64(x), float64(y)))
-}
-
-func digitGroup2Text(group digitGroup, useAnd bool) (ret string) {
+func digitGroup2Text(group digitGroup, useAnd bool) string {
+	if group == 0 {
+		return ""
+	}
 	hundreds := group / 100
-	tensUnits := intMod(int(group), 100)
+	tensUnits := int(group % 100)
 
+	var b strings.Builder
 	if hundreds != 0 {
-		ret += _smallNumbers[hundreds] + " hundred"
-
+		b.WriteString(_smallNumbers[hundreds])
+		b.WriteString(" hundred")
 		if tensUnits != 0 {
-			ret += separator(useAnd)
+			b.WriteString(separator(useAnd))
 		}
 	}
 
 	tens := tensUnits / 10
-	units := intMod(tensUnits, 10)
+	units := tensUnits % 10
 
 	if tens >= 2 {
-		ret += _tens[tens]
-
+		b.WriteString(_tens[tens])
 		if units != 0 {
-			ret += "-" + _smallNumbers[units]
+			b.WriteByte('-')
+			b.WriteString(_smallNumbers[units])
 		}
 	} else if tensUnits != 0 {
-		ret += _smallNumbers[tensUnits]
+		b.WriteString(_smallNumbers[tensUnits])
 	}
-	return
+	return b.String()
 }
 
 // separator returns proper separator string between number groups.
@@ -1106,7 +1073,6 @@ func separator(useAnd bool) string {
 }
 
 func DateInBetween(dateFormat, compareDate, startDate, endDate string) bool {
-
 	comp, err := time.Parse(dateFormat, compareDate)
 	if err != nil {
 		return false
@@ -1122,19 +1088,18 @@ func DateInBetween(dateFormat, compareDate, startDate, endDate string) bool {
 		return false
 	}
 
-	if (comp.Equal(start) || comp.After(start)) && (comp.Equal(end) || comp.Before(end)) {
-		return true
-	}
-	return false
+	return !comp.Before(start) && !comp.After(end)
 }
 
 func DayCountBetweenTwoDates(startDate, endDate string) int {
-
 	a, _ := time.Parse("2006-01-02", startDate)
 	b, _ := time.Parse("2006-01-02", endDate)
 
 	if a.After(b) {
 		a, b = b, a
+	}
+	if b.Year()-a.Year() < 290 {
+		return int(b.Sub(a) / (24 * time.Hour))
 	}
 	dayCount := -a.YearDay()
 	for year := a.Year(); year < b.Year(); year++ {
